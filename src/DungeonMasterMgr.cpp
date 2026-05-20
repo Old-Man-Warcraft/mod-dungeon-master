@@ -189,6 +189,9 @@ public:
                     Player* p = itr.GetSource();
                     if (!p || !p->IsAlive() || p->IsGameMaster())
                         continue;
+                    // Cheap distance pre-check before the more expensive LOI/distance call
+                    if (!me->IsWithinDistInMap(p, aggroRange))
+                        continue;
 
                     float dist = me->GetDistance(p);
                     if (dist < closest
@@ -306,8 +309,13 @@ PendingPhaseCheck DungeonMasterMgr::CreatePendingPhaseCheck(Session const& sessi
     for (auto const& sc : session.SpawnedCreatures)
         trackedGuids.insert(sc.Guid);
 
+    // Search from the dead creature's position with the detection radius; avoids a
+    // full-map 5000y sweep. Fall back to refPlayer if creature is no longer in world.
     std::list<Creature*> nearby;
-    refPlayer->GetCreatureListWithEntryInGrid(nearby, 0, 5000.0f);
+    WorldObject* searchOrigin = (creature && creature->IsInWorld())
+        ? static_cast<WorldObject*>(const_cast<Creature*>(creature))
+        : static_cast<WorldObject*>(refPlayer);
+    searchOrigin->GetCreatureListWithEntryInGrid(nearby, 0, PHASE_DETECTION_RADIUS);
 
     for (Creature* candidate : nearby)
     {
@@ -481,30 +489,31 @@ void DungeonMasterMgr::LoadDungeonBossPool()
         mapList += std::to_string(dungeons[i].MapId);
     }
 
-    // Query for scripted elite creatures that spawn in dungeon maps.
-    char query[2048];
-    snprintf(query, sizeof(query),
+    // Build the query using std::string so any number of configured dungeons is handled
+    // without risk of a fixed-size buffer overflow (the old char[2048] would silently
+    // truncate mapList for servers with many configured dungeons).
+    std::string bossQuery =
+        std::string(
         "SELECT DISTINCT c.map, ct.entry, ct.name, ct.type, ct.minlevel, ct.maxlevel "
         "FROM creature_template ct "
         "JOIN creature c ON c.id1 = ct.entry "
         "LEFT JOIN creature_template_movement ctm ON ct.entry = ctm.CreatureId "
-        "WHERE c.map IN (%s) "
+        "WHERE c.map IN (") + mapList + ") "
         "AND ct.`rank` IN (1, 2) "
         "AND ct.ScriptName != '' "
         "AND ct.type > 0 AND ct.type <= 10 "
         "AND ct.minlevel > 0 "
         "AND ct.VehicleId = 0 "
-        "AND (ctm.Ground IS NULL OR ctm.Ground != 0) "  // no water-only creatures
-        "AND (ct.unit_flags & 2) = 0 "       // not NON_ATTACKABLE
-        "AND ct.name NOT LIKE '%%Trigger%%' "
-        "AND ct.name NOT LIKE '%%Invisible%%' "
-        "AND ct.name NOT LIKE '%%Dummy%%' "
-        "AND ct.name NOT LIKE '%%Visual%%' "
-        "AND ct.name NOT LIKE '%%Server%%' "
-        "ORDER BY ct.type, ct.minlevel",
-        mapList.c_str());
+        "AND (ctm.Ground IS NULL OR ctm.Ground != 0) "
+        "AND (ct.unit_flags & 2) = 0 "
+        "AND ct.name NOT LIKE '%Trigger%' "
+        "AND ct.name NOT LIKE '%Invisible%' "
+        "AND ct.name NOT LIKE '%Dummy%' "
+        "AND ct.name NOT LIKE '%Visual%' "
+        "AND ct.name NOT LIKE '%Server%' "
+        "ORDER BY ct.type, ct.minlevel";
 
-    QueryResult result = WorldDatabase.Query(query);
+    QueryResult result = WorldDatabase.Query(bossQuery);
 
     if (!result)
     {
@@ -1628,7 +1637,7 @@ std::vector<SpawnPoint> DungeonMasterMgr::GetSpawnPointsForMap(uint32 mapId, Pos
 }
 
 // Instance population
-void DungeonMasterMgr::ClearDungeonCreatures(InstanceMap* map)
+void DungeonMasterMgr::ClearDungeonCreatures(InstanceMap* map, Session const* session)
 {
     if (!map) return;
 
@@ -1684,15 +1693,20 @@ void DungeonMasterMgr::ClearDungeonCreatures(InstanceMap* map)
 
     // Phase 3: grid sweep for script-spawned creatures
     uint32 gridRemoved = 0;
-    Map::PlayerList const& players = map->GetPlayers();
-    for (auto const& itr : players)
-    {
-        Player* p = itr.GetSource();
-        if (!p || !p->IsInWorld()) continue;
 
+    // Do not iterate map->GetPlayers() here. During dungeon entry, the live map player
+    // list can still be churning while teleports finish, and past crashes pointed at
+    // invalid player references during this exact cleanup sweep. Use the session's
+    // reference player instead, which is stable enough for a large-radius grid query.
+    Player* gridSweepPlayer = session ? GetReferencePlayer(*session) : nullptr;
+    if (gridSweepPlayer && (!gridSweepPlayer->IsInWorld() || gridSweepPlayer->GetMap() != map))
+        gridSweepPlayer = nullptr;
+
+    if (gridSweepPlayer)
+    {
         std::list<Creature*> gridCreatures;
         std::vector<ObjectGuid> gridCreatureGuids;
-        p->GetCreatureListWithEntryInGrid(gridCreatures, 0, 5000.0f);
+        gridSweepPlayer->GetCreatureListWithEntryInGrid(gridCreatures, 0, 5000.0f);
 
         for (Creature* c : gridCreatures)
         {
@@ -1714,11 +1728,10 @@ void DungeonMasterMgr::ClearDungeonCreatures(InstanceMap* map)
             c->DespawnOrUnsummon();
             ++gridRemoved;
         }
-
-        // Only need one player's grid sweep (the grid search radius
-        // is large enough to cover the entire dungeon)
-        break;
     }
+    else
+        LOG_DEBUG(DM_LOG_CATEGORY, "DungeonMaster: Skipped grid sweep cleanup for map {} (inst {}) — no stable session player available.",
+            map->GetId(), instanceId);
 
     LOG_INFO(DM_LOG_CATEGORY, "DungeonMaster: Cleared {} tracked + {} DB + {} grid creatures from map {} (inst {})",
         totalRemoved, dbRemoved, gridRemoved, map->GetId(), instanceId);
@@ -1742,10 +1755,10 @@ void DungeonMasterMgr::OpenAllDoors(InstanceMap* map)
     {
         GameObject* go = map->GetGameObject(guid);
         if (go && go->IsInWorld())
-            go->Delete();
+            go->SetGoState(GO_STATE_ACTIVE);  // open non-destructively; Delete() permanently removes DB-spawned objects
     }
 
-    LOG_DEBUG(DM_LOG_CATEGORY, "DungeonMaster: Removed {} doors from instance.", doorGuids.size());
+    LOG_DEBUG(DM_LOG_CATEGORY, "DungeonMaster: Opened {} doors in instance.", doorGuids.size());
 }
 
 // Populate dungeon with themed creatures and bosses
@@ -1777,20 +1790,20 @@ void DungeonMasterMgr::PopulateDungeon(Session* session, InstanceMap* map)
                         reason);
     };
 
-    ClearDungeonCreatures(map);
+    ClearDungeonCreatures(map, session);
     OpenAllDoors(map);
 
     // Mark all boss encounters as DONE so scripts don't interfere
     if (InstanceScript* script = map->GetInstanceScript())
     {
         uint32 bossesNeutralized = 0;
-        // Loop through boss indices.  GetBossState returns TO_BE_DECIDED (5)
-        // for indices past the end of the encounter list — use as sentinel.
+        // Loop through all possible boss indices.  Use continue (not break) on
+        // TO_BE_DECIDED so non-contiguous encounter lists aren't truncated early.
         for (uint32 i = 0; i < 25; ++i)
         {
             EncounterState state = script->GetBossState(i);
             if (state == TO_BE_DECIDED)
-                break;   // Past the last boss — stop
+                continue;   // No encounter at this index — skip, don't stop
 
             if (state != DONE)
             {
@@ -1982,8 +1995,13 @@ void DungeonMasterMgr::PopulateDungeon(Session* session, InstanceMap* map)
         // --- AI ---
         // Trash / rare spawns use DungeonMasterCreatureAI.
         // Bosses keep their native AI so scripted abilities and phase changes still work.
+        // All trash creatures in the pool have ScriptName='' (no scripted callbacks),
+        // so replacing their AI and re-initializing is safe.
         if (!isBoss)
+        {
             c->SetAI(new DungeonMasterCreatureAI(c));
+            c->AI()->InitializeAI();
+        }
 
         // Force visibility refresh or client won't see the creature
         c->UpdateObjectVisibility(true);
@@ -2245,7 +2263,7 @@ void DungeonMasterMgr::PopulateDungeon(Session* session, InstanceMap* map)
         {
             EncounterState state = script->GetBossState(i);
             if (state == TO_BE_DECIDED)
-                break;
+                continue;   // No encounter at this index — skip, don't stop
             if (state == DONE)
             {
                 script->SetBossState(i, NOT_STARTED);
@@ -2808,7 +2826,9 @@ void DungeonMasterMgr::HandlePlayerDeath(Player* player)
         for (const auto& psd : liveSession.Players)
         {
             Player* p = ObjectAccessor::FindPlayer(psd.PlayerGuid);
-            if (!p) continue;
+            // Skip players on a loading screen; ResurrectPlayer/TeleportTo on a
+            // non-in-world player is undefined behaviour and a known crash vector.
+            if (!p || !p->IsInWorld()) continue;
             p->RemoveFlag(PLAYER_FIELD_BYTES, PLAYER_FIELD_BYTE_NO_RELEASE_WINDOW);
             if (!p->IsAlive()) { p->ResurrectPlayer(1.0f); p->SpawnCorpseBones(); }
             if (p->GetSession())
@@ -3958,13 +3978,10 @@ void DungeonMasterMgr::SaveLeaderboardEntry(const Session& session)
         totalDeaths += pd.Deaths;
     }
 
-    std::string safeName = leaderName;
-    size_t pos = 0;
-    while ((pos = safeName.find('\'', pos)) != std::string::npos)
-    {
-        safeName.replace(pos, 1, "''");
-        pos += 2;
-    }
+    // Use the database driver's own escape function to handle all SQL metacharacters
+    // (backslash, single-quote, NUL bytes, etc.).  Manual single-quote doubling is
+    // insufficient when the MySQL server is not in NO_BACKSLASH_ESCAPES mode.
+    CharacterDatabase.EscapeString(leaderName);
 
     char query[512];
     snprintf(query, sizeof(query),
@@ -3972,7 +3989,7 @@ void DungeonMasterMgr::SaveLeaderboardEntry(const Session& session)
         "(guid, char_name, map_id, difficulty_id, clear_time, party_size, scaled, "
         "effective_level, mobs_killed, bosses_killed, deaths) "
         "VALUES (%u, '%s', %u, %u, %u, %u, %u, %u, %u, %u, %u)",
-        session.LeaderGuid.GetCounter(), safeName.c_str(),
+        session.LeaderGuid.GetCounter(), leaderName.c_str(),
         session.MapId, session.DifficultyId, clearTime,
         partySize, session.ScaleToParty ? 1u : 0u,
         static_cast<uint32>(session.EffectiveLevel),
@@ -4282,11 +4299,21 @@ void DungeonMasterMgr::Update(uint32 diff)
         std::vector<ObjectGuid> PlayerGuids;
     };
 
+    // Loot fills are deferred outside _sessionMutex to avoid calling ObjectAccessor/
+    // group functions (which can trigger scripts) while the session lock is held.
+    struct PendingLootFill
+    {
+        Creature* C;
+        Session   SessionSnap;  // value copy of session state at time of death detection
+        bool      IsBoss;
+    };
+
     std::vector<std::pair<uint32, bool>> toEnd;
     std::vector<std::pair<uint32, uint32>> roguelikeCompleted; // {runId, sessionId}
     std::vector<uint32> toPopulate;
     std::vector<PendingStrayCleanup> strayCleanup;
     std::vector<PendingRevive> pendingRevives;
+    std::vector<PendingLootFill> pendingLootFills;
 
     {
         std::lock_guard<std::mutex> lock(_sessionMutex);
@@ -4349,7 +4376,10 @@ void DungeonMasterMgr::Update(uint32 diff)
                             if (!sc.LootFilled && c)
                             {
                                 sc.LootFilled = true;
-                                FillCreatureLoot(c, &session, sc.IsBoss);
+                                // Defer loot fill outside the session lock; FillCreatureLoot
+                                // calls ObjectAccessor, group APIs, and script hooks that can
+                                // re-enter the manager and deadlock if we hold _sessionMutex.
+                                pendingLootFills.push_back({c, session, sc.IsBoss});
                             }
 
                             if (!sc.KillCredited)
@@ -4388,8 +4418,12 @@ void DungeonMasterMgr::Update(uint32 diff)
                         Map* scanMap = ref->GetMap();
                         if (scanMap && scanMap->IsDungeon() && ppc.DeathPos.GetPositionX() != 0.0f)
                         {
+                            // Scan a bounded radius (200y covers any dungeon room) around the
+                            // reference player.  The subsequent distance check to ppc.DeathPos
+                            // further filters to PHASE_DETECTION_RADIUS (20y) so we never
+                            // misidentify distant scripted creatures as phase 2 targets.
                             std::list<Creature*> nearby;
-                            ref->GetCreatureListWithEntryInGrid(nearby, 0, 5000.0f);
+                            ref->GetCreatureListWithEntryInGrid(nearby, 0, 200.0f);
 
                             for (Creature* nc : nearby)
                             {
@@ -4400,7 +4434,6 @@ void DungeonMasterMgr::Update(uint32 diff)
                                 if (ourGuids.count(nc->GetGUID()) > 0)
                                     continue;  // Already tracked
 
-                                // Check distance from boss death position (within 40 yards)
                                 float dx = nc->GetPositionX() - ppc.DeathPos.GetPositionX();
                                 float dy = nc->GetPositionY() - ppc.DeathPos.GetPositionY();
                                 float dz = nc->GetPositionZ() - ppc.DeathPos.GetPositionZ();
@@ -4785,6 +4818,11 @@ void DungeonMasterMgr::Update(uint32 diff)
 
     for (const auto& [id, ok] : toEnd)
         EndSession(id, ok);
+
+    // Deferred loot fills: called outside _sessionMutex to avoid deadlocks with
+    // group/script APIs that can call back into this manager.
+    for (auto& plf : pendingLootFills)
+        FillCreatureLoot(plf.C, &plf.SessionSnap, plf.IsBoss);
 
     // Process roguelike completions outside session lock
     for (const auto& [runId, sessId] : roguelikeCompleted)

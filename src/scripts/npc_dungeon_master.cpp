@@ -960,7 +960,24 @@ private:
     }
 };
 
+// Purge stale gossip selections when a player disconnects so the static map
+// doesn't grow unboundedly on a long-running server.
+class npc_dungeon_master_logout_cleanup : public PlayerScript
+{
+public:
+    npc_dungeon_master_logout_cleanup()
+        : PlayerScript("npc_dungeon_master_logout_cleanup") {}
+
+    void OnPlayerLogout(Player* player) override
+    {
+        if (!player) return;
+        std::lock_guard<std::mutex> lk(sSelMutex);
+        sSelections.erase(player->GetGUID());
+    }
+};
+
 void AddSC_npc_dungeon_master()
 {
     new npc_dungeon_master();
+    new npc_dungeon_master_logout_cleanup();
 }

@@ -331,19 +331,23 @@ bool RoguelikeMgr::StartRun(Player* leader, uint32 difficultyId, uint32 themeId,
 
 void RoguelikeMgr::OnDungeonCompleted(uint32 runId, uint32 sessionId)
 {
+    // Validate session ID under lock.  All subsequent accesses use the run pointer
+    // which is safe here because OnDungeonCompleted / OnPartyWipe / EndRun all run
+    // on the single world-update thread — no concurrent erase of _activeRuns[runId]
+    // can happen while this function is on the stack.  The lock is still used for
+    // memory-ordering safety so other threads (e.g. web API) see consistent state.
     RoguelikeRun* run = nullptr;
     {
         std::lock_guard<std::mutex> lock(_runMutex);
         auto it = _activeRuns.find(runId);
         if (it == _activeRuns.end()) return;
+        if (it->second.CurrentSessionId != sessionId)
+        {
+            LOG_WARN(DM_LOG_CATEGORY, "RoguelikeMgr: OnDungeonCompleted — session {} != current {}",
+                sessionId, it->second.CurrentSessionId);
+            return;
+        }
         run = &it->second;
-    }
-
-    if (run->CurrentSessionId != sessionId)
-    {
-        LOG_WARN(DM_LOG_CATEGORY, "RoguelikeMgr: OnDungeonCompleted — session {} != current {}",
-            sessionId, run->CurrentSessionId);
-        return;
     }
 
     // Copy data before cleanup invalidates the session
@@ -392,11 +396,12 @@ void RoguelikeMgr::OnDungeonCompleted(uint32 runId, uint32 sessionId)
     // Apply a new buff stack (+10% all stats)
     IncrementBuffStacks(run->RunId);
 
-    // Announce progress
-    char buf[512];
-    snprintf(buf, sizeof(buf),
-        "|cFF00FFFF[Roguelike]|r |cFFFFD700Floor %u cleared!|r "
-        "Advancing to |cFFFF0000Tier %u|r...",
+    // Build announcement with std::string to avoid overflowing a fixed buffer when
+    // many affixes have long names (the old char[512] + double-snprintf could silently
+    // truncate or — with very many affixes — write past the end of the buffer).
+    std::string msg = Acore::StringFormat(
+        "|cFF00FFFF[Roguelike]|r |cFFFFD700Floor {} cleared!|r "
+        "Advancing to |cFFFF0000Tier {}|r...",
         run->DungeonsCleared, run->CurrentTier);
 
     // Append active affixes
@@ -414,12 +419,9 @@ void RoguelikeMgr::OnDungeonCompleted(uint32 runId, uint32 sessionId)
         }
     }
     if (!affixStr.empty())
-    {
-        size_t len = strlen(buf);
-        snprintf(buf + len, sizeof(buf) - len, " Affixes: %s", affixStr.c_str());
-    }
+        msg += " Affixes: " + affixStr;
 
-    AnnounceToRun(*run, buf);
+    AnnounceToRun(*run, msg.c_str());
 
     // Grace period for abandoned detection
     run->TransitionStartTime = GameTime::GetGameTime().count();
@@ -441,6 +443,8 @@ void RoguelikeMgr::OnDungeonCompleted(uint32 runId, uint32 sessionId)
 // Handle party wipe
 void RoguelikeMgr::OnPartyWipe(uint32 runId)
 {
+    // Same single-thread safety note as OnDungeonCompleted: all callers are on the
+    // world-update thread so the run pointer is stable while this function executes.
     RoguelikeRun* run = nullptr;
     {
         std::lock_guard<std::mutex> lock(_runMutex);
@@ -538,6 +542,7 @@ void RoguelikeMgr::OnPartyWipe(uint32 runId)
 // End run gracefully (voluntary exit or no dungeons left)
 void RoguelikeMgr::EndRun(uint32 runId, bool announceResults)
 {
+    // Same single-thread safety note as OnDungeonCompleted.
     RoguelikeRun* run = nullptr;
     {
         std::lock_guard<std::mutex> lock(_runMutex);
@@ -864,30 +869,36 @@ void RoguelikeMgr::ApplyBuffAura(Player* player, uint32 stacks)
 
 void RoguelikeMgr::IncrementBuffStacks(uint32 runId)
 {
-    RoguelikeRun* run = nullptr;
+    // Capture all data needed for player iteration and announcement while the
+    // lock is held, so we never dereference a potentially-stale run pointer
+    // after the lock is released.
+    uint32 newStacks = 0;
+    std::vector<RoguelikePlayerData> players;
     {
         std::lock_guard<std::mutex> lock(_runMutex);
         auto it = _activeRuns.find(runId);
         if (it == _activeRuns.end()) return;
-        run = &it->second;
+        ++it->second.BuffStacks;
+        newStacks = it->second.BuffStacks;
+        players   = it->second.Players;
     }
 
-    ++run->BuffStacks;
-
-    for (const auto& pd : run->Players)
+    for (const auto& pd : players)
     {
         Player* p = ObjectAccessor::FindPlayer(pd.PlayerGuid);
         if (p && p->IsInWorld())
-            ApplyBuffAura(p, run->BuffStacks);
+            ApplyBuffAura(p, newStacks);
     }
 
-    // Announce
-    float totalPct = BUFF_PCT_PER_STACK * run->BuffStacks;
+    float totalPct = BUFF_PCT_PER_STACK * newStacks;
     char buf[256];
     snprintf(buf, sizeof(buf),
         "|cFF00FFFF[Roguelike]|r |cFF00FF00+%.0f%% All Stats|r (Stack %u)",
-        totalPct, run->BuffStacks);
-    AnnounceToRun(*run, buf);
+        totalPct, newStacks);
+    for (const auto& pd : players)
+        if (Player* p = ObjectAccessor::FindPlayer(pd.PlayerGuid))
+            if (p->GetSession())
+                ChatHandler(p->GetSession()).SendSysMessage(buf);
 }
 
 void RoguelikeMgr::ApplyBuffStacks(Player* player, uint32 runId)
@@ -1154,6 +1165,12 @@ void RoguelikeMgr::Update(uint32 diff)
 
     std::vector<uint32> toAbandon;
 
+    // Collect pending buff re-applications; applied AFTER releasing _runMutex so that
+    // AddAura/RemoveAura cannot trigger script hooks that call back into this manager
+    // (which would deadlock on _runMutex).
+    struct PendingBuff { Player* P; uint32 Stacks; };
+    std::vector<PendingBuff> pendingBuffs;
+
     {
         std::lock_guard<std::mutex> lock(_runMutex);
 
@@ -1192,11 +1209,15 @@ void RoguelikeMgr::Update(uint32 diff)
                     if (!p || !p->IsInWorld() || !p->IsAlive()) continue;
 
                     if (!p->HasAura(BUFF_SPELL_ID))
-                        ApplyBuffAura(p, run.BuffStacks);
+                        pendingBuffs.push_back({p, run.BuffStacks});
                 }
             }
         }
     }
+
+    // Apply buffs outside the lock — safe against re-entrant locking from spell scripts.
+    for (auto& pb : pendingBuffs)
+        ApplyBuffAura(pb.P, pb.Stacks);
 
     for (uint32 rid : toAbandon)
     {
@@ -1217,13 +1238,9 @@ void RoguelikeMgr::SaveRoguelikeLeaderboard(const RoguelikeRun& run)
     if (Player* leader = ObjectAccessor::FindPlayer(run.LeaderGuid))
         leaderName = leader->GetName();
 
-    std::string safeName = leaderName;
-    size_t pos = 0;
-    while ((pos = safeName.find('\'', pos)) != std::string::npos)
-    {
-        safeName.replace(pos, 1, "''");
-        pos += 2;
-    }
+    // Use the database driver's escape function — handles backslash and NUL bytes
+    // that the old single-quote-doubling loop missed.
+    CharacterDatabase.EscapeString(leaderName);
 
     uint8 partySize = static_cast<uint8>(run.Players.size());
 
@@ -1233,7 +1250,7 @@ void RoguelikeMgr::SaveRoguelikeLeaderboard(const RoguelikeRun& run)
         "(guid, char_name, tier_reached, dungeons_cleared, total_kills, "
         "total_bosses, total_deaths, run_duration, party_size) "
         "VALUES (%u, '%s', %u, %u, %u, %u, %u, %u, %u)",
-        run.LeaderGuid.GetCounter(), safeName.c_str(),
+        run.LeaderGuid.GetCounter(), leaderName.c_str(),
         run.CurrentTier, run.DungeonsCleared,
         run.TotalMobsKilled + run.TotalBossesKilled,
         run.TotalBossesKilled, run.TotalDeaths,

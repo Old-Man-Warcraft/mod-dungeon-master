@@ -10,6 +10,7 @@
 #include "Group.h"
 #include "DungeonMasterMgr.h"
 #include "DMConfig.h"
+#include "RoguelikeMgr.h"
 #include "StringConvert.h"
 #include "Tokenize.h"
 #include "dm_launch_shared.h"
@@ -147,7 +148,16 @@ public:
     static bool HandleReload(ChatHandler* h)
     {
         sDMConfig->LoadConfig(true);
-        h->SendSysMessage("DungeonMaster: Configuration reloaded.");
+        if (sDMConfig->IsEnabled())
+        {
+            sDungeonMasterMgr->Initialize();
+            sRoguelikeMgr->Initialize();
+            h->SendSysMessage("DungeonMaster: Configuration and creature pools reloaded.");
+        }
+        else
+        {
+            h->SendSysMessage("DungeonMaster: Configuration reloaded (module is disabled).");
+        }
         return true;
     }
 

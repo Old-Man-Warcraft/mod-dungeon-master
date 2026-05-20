@@ -24,6 +24,16 @@ public:
     void OnAfterConfigLoad(bool reload) override
     {
         sDMConfig->LoadConfig(reload);
+
+        // If this is a live reload and the module is now enabled, (re)load the creature
+        // pools and all DB data.  This handles the case where the module was disabled at
+        // startup (so OnStartup skipped Initialize) and was later enabled via .reload config.
+        // It also refreshes pool data when operators hot-reload dungeon settings.
+        if (reload && sDMConfig->IsEnabled())
+        {
+            sDungeonMasterMgr->Initialize();
+            sRoguelikeMgr->Initialize();
+        }
     }
 
     void OnStartup() override

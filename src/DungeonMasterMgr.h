@@ -56,7 +56,7 @@ public:
     void OnCreatureDeathHook(Creature* creature);
 
     // Dungeon population
-    void ClearDungeonCreatures(InstanceMap* map);
+    void ClearDungeonCreatures(InstanceMap* map, Session const* session = nullptr);
     void OpenAllDoors(InstanceMap* map);
     void PopulateDungeon(Session* session, InstanceMap* map);
 
