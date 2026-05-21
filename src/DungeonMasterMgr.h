@@ -96,7 +96,8 @@ public:
     /// Party average (or solo level), clamped to the difficulty tier for scaling / display.
     uint8       ComputeEffectiveLevelForDifficulty(Player* leader, uint32 difficultyId) const;
     uint32      SelectWeightedDungeon(uint32 difficultyId, uint32 themeId, uint32 previousMapId = 0,
-                                      uint8 bandMin = 0, uint8 bandMax = 0) const;
+                                      uint8 bandMin = 0, uint8 bandMax = 0,
+                                      uint8 maxDungeonMinLevel = 0) const;
 
     void   DistributeRoguelikeRewards(uint32 tier, uint8 effectiveLevel,
                                        const std::vector<ObjectGuid>& playerGuids);
@@ -136,6 +137,11 @@ private:
     void LoadLootPool();
     void CleanupSession(Session& session);
     void DespawnTrackedSessionCreatures(Session const& session, std::vector<ObjectGuid> const& trackedGuids);
+    std::vector<ObjectGuid> CopyTrackedInstanceCreatureGuids(uint32 instanceId) const;
+    std::vector<ObjectGuid> TakeTrackedInstanceCreatureGuids(uint32 instanceId);
+    void ResetTrackedInstanceCreatureGuids(uint32 instanceId);
+    void TrackInstanceCreatureGuid(uint32 instanceId, ObjectGuid guid);
+    void EraseTrackedInstanceCreatureGuids(uint32 instanceId);
 
     std::unordered_map<uint32, Session>      _activeSessions;
     std::unordered_map<uint32, uint32>       _instanceToSession;
@@ -159,6 +165,7 @@ private:
 
     std::map<std::pair<uint8,uint8>, ClassLevelStatEntry> _classLevelStats;
     std::unordered_map<uint32, std::vector<ObjectGuid>> _instanceCreatureGuids;
+    mutable std::mutex _instanceCreatureGuidsMutex;
 
     std::vector<RewardItem> _rewardItems;
     std::vector<LootPoolItem> _lootPool;

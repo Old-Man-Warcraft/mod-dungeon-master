@@ -73,6 +73,31 @@ uint32 CountEligiblePartyMembers(Player* player)
     return std::max<uint32>(count, 1);
 }
 
+uint8 GetLowestEligiblePartyLevel(Player* player)
+{
+    if (!player)
+        return 1;
+
+    Group* group = player->GetGroup();
+    if (!group)
+        return player->GetLevel();
+
+    uint8 lowestLevel = player->GetLevel();
+    bool found = false;
+
+    for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+    {
+        Player* member = ref->GetSource();
+        if (!member || !member->IsInWorld())
+            continue;
+
+        lowestLevel = found ? std::min<uint8>(lowestLevel, member->GetLevel()) : member->GetLevel();
+        found = true;
+    }
+
+    return found ? lowestLevel : player->GetLevel();
+}
+
 uint32 GetDungeonMaxPlayers(uint32 mapId)
 {
     MapEntry const* mapEntry = sMapStore.LookupEntry(mapId);
@@ -111,6 +136,30 @@ bool ValidateSelectedDungeonGroupSize(Player* player, uint32 mapId, std::string&
         maxPlayers == 1 ? "" : "s",
         partySize,
         partySize == 1 ? "" : "s");
+    return false;
+}
+
+bool ValidateSelectedDungeonLevel(Player* player, uint32 mapId, std::string& reason)
+{
+    if (!player)
+    {
+        reason = "invalid player session";
+        return false;
+    }
+
+    DungeonMaster::DungeonInfo const* dungeon = sDMConfig->GetDungeon(mapId);
+    if (!dungeon)
+    {
+        reason = Acore::StringFormat("unknown dungeon map {}", mapId);
+        return false;
+    }
+
+    uint8 lowestEligibleLevel = GetLowestEligiblePartyLevel(player);
+    if (lowestEligibleLevel >= dungeon->MinLevel)
+        return true;
+
+    reason = Acore::StringFormat("{} requires level {} but your lowest eligible party member is level {}",
+        dungeon->Name, dungeon->MinLevel, lowestEligibleLevel);
     return false;
 }
 
@@ -255,7 +304,8 @@ bool StartChallengeFromSelection(Player* player, PlayerDMSelection const& select
     uint32 mapId = selection.MapId;
     if (mapId == 0)
     {
-        mapId = sDungeonMasterMgr->SelectWeightedDungeon(selection.DifficultyId, selection.ThemeId);
+        mapId = sDungeonMasterMgr->SelectWeightedDungeon(selection.DifficultyId, selection.ThemeId,
+            0, 0, 0, GetLowestEligiblePartyLevel(player));
         if (mapId == 0)
         {
             ChatHandler(player->GetSession()).SendSysMessage(
@@ -269,6 +319,14 @@ bool StartChallengeFromSelection(Player* player, PlayerDMSelection const& select
     {
         ChatHandler(player->GetSession()).PSendSysMessage(
             "|cFFFF0000[Dungeon Master]|r {}.", groupSizeError);
+        return false;
+    }
+
+    std::string levelError;
+    if (!ValidateSelectedDungeonLevel(player, mapId, levelError))
+    {
+        ChatHandler(player->GetSession()).PSendSysMessage(
+            "|cFFFF0000[Dungeon Master]|r {}.", levelError);
         return false;
     }
 
