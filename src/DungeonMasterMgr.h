@@ -6,10 +6,10 @@
 #ifndef DUNGEON_MASTER_MGR_H
 #define DUNGEON_MASTER_MGR_H
 
-#include "DMTypes.h"
 #include "DMConfig.h"
-#include <mutex>
+#include "DMTypes.h"
 #include <map>
+#include <mutex>
 #include <unordered_map>
 
 class Player;
@@ -39,6 +39,7 @@ public:
     uint32    GetSessionIdByPlayer(ObjectGuid playerGuid) const;
     bool      GetSessionSnapshot(uint32 sessionId, Session& snapshot) const;
     bool      GetSessionSnapshotByPlayer(ObjectGuid playerGuid, Session& snapshot) const;
+    bool      IsParticipant(Player const* player) const;
     bool      HasActiveSessionForInstance(uint32 instanceId) const;
     void      RegisterSessionInstance(uint32 sessionId, uint32 instanceId);
     Session*  GetSessionByPlayer(ObjectGuid playerGuid);

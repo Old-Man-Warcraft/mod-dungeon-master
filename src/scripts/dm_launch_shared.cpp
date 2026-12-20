@@ -9,11 +9,12 @@
 #include "DBCStores.h"
 #include "DMConfig.h"
 #include "DungeonMasterMgr.h"
+#include "Group.h"
 #include "Log.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
-#include "Group.h"
 #include "RoguelikeMgr.h"
+#include "WorldSession.h"
 #ifdef MOD_PLAYERBOTS
 #include "PlayerbotAI.h"
 #include "PlayerbotMgr.h"
@@ -236,21 +237,35 @@ bool ValidateDungeonMasterParty(Player* player, std::string& reason)
         return false;
     }
 
-    if (!GetActiveChallengeModeName(player).empty())
+    Group* party = player->GetGroup();
+    if (player->GetSession()->IsHeadless() || (party && !party->IsLeader(player->GetGUID())))
     {
-        reason = Acore::StringFormat("{} cannot use Dungeon Master while Challenge Modes is active ({})",
-            player->GetName(), GetActiveChallengeModeName(player));
+        reason = "a human party leader must start the challenge";
         return false;
     }
 
-    Group* group = player->GetGroup();
-    if (!group)
+    if ((party && (party->isRaidGroup() || party->isLFGGroup())) ||
+        player->GetDifficulty(false) != DUNGEON_DIFFICULTY_NORMAL)
+    {
+        reason = "select normal difficulty and use a standard five-player party or play solo";
+        return false;
+    }
+
+    std::string const leaderMode = GetActiveChallengeModeName(player);
+    if (!leaderMode.empty())
+    {
+        reason = Acore::StringFormat("{} cannot use Dungeon Master while Challenge Modes is active ({})",
+            player->GetName(), leaderMode);
+        return false;
+    }
+
+    if (!party)
         return true;
 
-    for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+    for (GroupReference* ref = party->GetFirstMember(); ref; ref = ref->next())
     {
         Player* member = ref->GetSource();
-        if (!member || !member->GetSession())
+        if (!member || member == player || !member->GetSession())
             continue;
 
         std::string challengeMode = GetActiveChallengeModeName(member);

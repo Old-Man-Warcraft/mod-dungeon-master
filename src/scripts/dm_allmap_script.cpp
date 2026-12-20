@@ -3,13 +3,13 @@
  * Triggers dungeon population when a player enters the instance map.
  */
 
-#include "ScriptMgr.h"
+#include "Chat.h"
+#include "DMConfig.h"
+#include "DungeonMasterMgr.h"
+#include "Log.h"
 #include "Map.h"
 #include "Player.h"
-#include "DungeonMasterMgr.h"
-#include "DMConfig.h"
-#include "Chat.h"
-#include "Log.h"
+#include "ScriptMgr.h"
 #include <cstdio>
 
 using namespace DungeonMaster;
@@ -30,7 +30,7 @@ public:
             return;
 
         // Only care about dungeon maps
-        if (!map->IsDungeon())
+        if (!map->IsNonRaidDungeon() || map->IsHeroic() || !map->GetInstanceId())
             return;
 
         Session session;
@@ -49,7 +49,7 @@ public:
         if (session.State != SessionState::InProgress)
             return;
 
-        if (map->GetId() != session.MapId)
+        if (map->GetId() != session.MapId || player->GetGUID() != session.LeaderGuid || session.InstanceId)
             return;
 
         // Only populate once — guard against duplicate triggers.
@@ -64,11 +64,7 @@ public:
         uint32 instanceId = instance->GetInstanceId();
         sDungeonMasterMgr->RegisterSessionInstance(session.SessionId, instanceId);
 
-        // Do not populate here while the party is still teleporting into the instance.
-        // ClearDungeonCreatures() performs a player-grid sweep, and running it from the
-        // enter hook can race against the live player list during map-enter churn.
-        // DungeonMasterMgr::Update() already has a deferred populate path once the map
-        // has stabilized and at least one session player is safely present in-instance.
+        // Population waits for every participant to finish the transfer.
         LOG_INFO(DM_LOG_CATEGORY, "DungeonMaster: Session {} — population deferred from OnPlayerEnterAll (player {}, map {}, inst {})",
             session.SessionId, player->GetName(), map->GetId(), instanceId);
     }

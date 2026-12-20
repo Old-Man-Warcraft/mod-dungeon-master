@@ -4,22 +4,23 @@
  */
 
 #include "RoguelikeMgr.h"
-#include "DungeonMasterMgr.h"
-#include "DMConfig.h"
-#include "Player.h"
-#include "Group.h"
-#include "Creature.h"
-#include "ObjectAccessor.h"
 #include "Chat.h"
-#include "GameTime.h"
+#include "Creature.h"
+#include "DMConfig.h"
 #include "DatabaseEnv.h"
+#include "DungeonMasterMgr.h"
+#include "GameTime.h"
+#include "Group.h"
 #include "Log.h"
-#include "SpellAuras.h"
+#include "ObjectAccessor.h"
+#include "Player.h"
 #include "SpellAuraEffects.h"
-#include <random>
+#include "SpellAuras.h"
+#include "WorldSession.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <random>
 
 namespace DungeonMaster
 {
@@ -851,20 +852,39 @@ std::string RoguelikeMgr::GetActiveAffixNames(uint32 runId) const
 
 static constexpr uint32 BUFF_SPELL_ID = 25898;  // Greater Blessing of Kings
 
+// A short lease bounds the effect even if logout or a server interruption skips cleanup.
+static constexpr int32 RunBuffDuration = 15000;
+
 void RoguelikeMgr::ApplyBuffAura(Player* player, uint32 stacks)
 {
-    if (!player || !player->IsInWorld() || stacks == 0) return;
+    if (!player || !player->IsInWorld() || !stacks || !sDungeonMasterMgr->IsParticipant(player))
+        return;
 
-    // Remove old aura before reapplying with new stack count
-    player->RemoveAura(BUFF_SPELL_ID);
-
-    Aura* aura = player->AddAura(BUFF_SPELL_ID, player);
+    Aura* aura = player->GetAura(BUFF_SPELL_ID, player->GetGUID());
     if (aura)
     {
-        aura->SetStackAmount(static_cast<uint8>(stacks));
-        aura->SetMaxDuration(-1);
-        aura->SetDuration(-1);
+        if (aura->GetMaxDuration() != RunBuffDuration)
+            return;
     }
+    else
+    {
+        // Preserve ordinary Kings buffs, including those from grouped bots.
+        if (player->HasAura(BUFF_SPELL_ID) || player->HasAura(20217))
+            return;
+
+        aura = player->AddAura(BUFF_SPELL_ID, player);
+        if (!aura)
+            return;
+
+        aura->SetMaxDuration(RunBuffDuration);
+        aura->SetDuration(RunBuffDuration);
+    }
+
+    if (aura->GetDuration() < RunBuffDuration / 2)
+        aura->SetDuration(RunBuffDuration);
+
+    if (aura->GetStackAmount() != stacks)
+        aura->SetStackAmount(static_cast<uint8>(stacks));
 }
 
 void RoguelikeMgr::IncrementBuffStacks(uint32 runId)
@@ -878,18 +898,12 @@ void RoguelikeMgr::IncrementBuffStacks(uint32 runId)
         std::lock_guard<std::mutex> lock(_runMutex);
         auto it = _activeRuns.find(runId);
         if (it == _activeRuns.end()) return;
-        ++it->second.BuffStacks;
+        it->second.BuffStacks = std::min({ it->second.BuffStacks + 1u, sDMConfig->GetRoguelikeMaxBuffs(), 255u });
         newStacks = it->second.BuffStacks;
         players   = it->second.Players;
     }
 
-    for (const auto& pd : players)
-    {
-        Player* p = ObjectAccessor::FindPlayer(pd.PlayerGuid);
-        if (p && p->IsInWorld())
-            ApplyBuffAura(p, newStacks);
-    }
-
+    // The next floor applies its stacks after the party arrives in the new instance.
     float totalPct = BUFF_PCT_PER_STACK * newStacks;
     char buf[256];
     snprintf(buf, sizeof(buf),
@@ -903,23 +917,28 @@ void RoguelikeMgr::IncrementBuffStacks(uint32 runId)
 
 void RoguelikeMgr::ApplyBuffStacks(Player* player, uint32 runId)
 {
-    if (!player || !player->IsInWorld()) return;
+    uint32 stacks = 0;
+    {
+        std::lock_guard<std::mutex> lock(_runMutex);
+        auto it = _activeRuns.find(runId);
+        if (it == _activeRuns.end())
+            return;
 
-    std::lock_guard<std::mutex> lock(_runMutex);
-    auto it = _activeRuns.find(runId);
-    if (it == _activeRuns.end()) return;
+        stacks = it->second.BuffStacks;
+    }
 
-    if (it->second.BuffStacks == 0) return;
-    ApplyBuffAura(player, it->second.BuffStacks);
+    ApplyBuffAura(player, stacks);
 }
 
 void RoguelikeMgr::RemoveBuffStacks(Player* player, uint32 /*runId*/)
 {
-    if (!player || !player->IsInWorld()) return;
-    player->RemoveAura(BUFF_SPELL_ID);
-}
+    if (!player || !player->IsInWorld())
+        return;
 
-// AFFIX SELECTION
+    if (Aura* aura = player->GetAura(BUFF_SPELL_ID, player->GetGUID()))
+        if (aura->GetMaxDuration() == RunBuffDuration)
+            player->RemoveAura(aura);
+}
 
 void RoguelikeMgr::SelectAffixesForTier(RoguelikeRun& run)
 {
@@ -1061,24 +1080,25 @@ bool RoguelikeMgr::TransitionToNextDungeon(RoguelikeRun& run)
         return false;
     }
 
-    // Tag as roguelike
+    uint32 const sessionId = session->SessionId;
     session->RoguelikeRunId = run.RunId;
-    run.CurrentSessionId    = session->SessionId;
+    run.CurrentSessionId    = sessionId;
 
     // Register session mapping
     {
         std::lock_guard<std::mutex> lock(_runMutex);
-        _sessionToRun[session->SessionId] = run.RunId;
+        _sessionToRun[sessionId] = run.RunId;
     }
 
     // Start and teleport
     if (!sDungeonMasterMgr->StartDungeon(session))
     {
         LOG_ERROR(DM_LOG_CATEGORY, "RoguelikeMgr: StartDungeon failed for run {}", run.RunId);
-        sDungeonMasterMgr->CleanupRoguelikeSession(session->SessionId, false);
+        sDungeonMasterMgr->CleanupRoguelikeSession(sessionId, false);
+        run.CurrentSessionId = 0;
         {
             std::lock_guard<std::mutex> lock2(_runMutex);
-            _sessionToRun.erase(session->SessionId);
+            _sessionToRun.erase(sessionId);
         }
         return false;
     }
@@ -1086,10 +1106,11 @@ bool RoguelikeMgr::TransitionToNextDungeon(RoguelikeRun& run)
     if (!sDungeonMasterMgr->TeleportPartyIn(session))
     {
         LOG_ERROR(DM_LOG_CATEGORY, "RoguelikeMgr: Teleport failed for run {}", run.RunId);
-        sDungeonMasterMgr->CleanupRoguelikeSession(session->SessionId, false);
+        sDungeonMasterMgr->CleanupRoguelikeSession(sessionId, false);
+        run.CurrentSessionId = 0;
         {
             std::lock_guard<std::mutex> lock2(_runMutex);
-            _sessionToRun.erase(session->SessionId);
+            _sessionToRun.erase(sessionId);
         }
         return false;
     }
@@ -1168,7 +1189,7 @@ void RoguelikeMgr::Update(uint32 diff)
     // Collect pending buff re-applications; applied AFTER releasing _runMutex so that
     // AddAura/RemoveAura cannot trigger script hooks that call back into this manager
     // (which would deadlock on _runMutex).
-    struct PendingBuff { Player* P; uint32 Stacks; };
+    struct PendingBuff { ObjectGuid Guid; uint32 Stacks; };
     std::vector<PendingBuff> pendingBuffs;
 
     {
@@ -1180,10 +1201,8 @@ void RoguelikeMgr::Update(uint32 diff)
             if (run.TransitionStartTime > 0)
             {
                 uint64 elapsed = GameTime::GetGameTime().count() - run.TransitionStartTime;
-                if (elapsed < 30)
-                    continue;   // still in grace window
-                // Grace expired — clear flag so normal detection resumes
-                run.TransitionStartTime = 0;
+                if (elapsed >= 30)
+                    run.TransitionStartTime = 0;
             }
 
             // ---- Abandoned detection: all players offline ----
@@ -1191,10 +1210,14 @@ void RoguelikeMgr::Update(uint32 diff)
             for (const auto& pd : run.Players)
             {
                 Player* p = ObjectAccessor::FindPlayer(pd.PlayerGuid);
-                if (p && p->IsInWorld()) { anyOnline = true; break; }
+                if (p && p->IsInWorld() && p->GetSession() && !p->GetSession()->IsHeadless())
+                {
+                    anyOnline = true;
+                    break;
+                }
             }
 
-            if (!anyOnline)
+            if (!anyOnline && !run.TransitionStartTime)
             {
                 toAbandon.push_back(rid);
                 continue;
@@ -1208,16 +1231,15 @@ void RoguelikeMgr::Update(uint32 diff)
                     Player* p = ObjectAccessor::FindPlayer(pd.PlayerGuid);
                     if (!p || !p->IsInWorld() || !p->IsAlive()) continue;
 
-                    if (!p->HasAura(BUFF_SPELL_ID))
-                        pendingBuffs.push_back({p, run.BuffStacks});
+                    pendingBuffs.push_back({pd.PlayerGuid, run.BuffStacks});
                 }
             }
         }
     }
 
     // Apply buffs outside the lock — safe against re-entrant locking from spell scripts.
-    for (auto& pb : pendingBuffs)
-        ApplyBuffAura(pb.P, pb.Stacks);
+    for (auto const& pb : pendingBuffs)
+        ApplyBuffAura(ObjectAccessor::FindPlayer(pb.Guid), pb.Stacks);
 
     for (uint32 rid : toAbandon)
     {

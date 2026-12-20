@@ -6,12 +6,12 @@
  *   - Environmental (non-session): capped at 3% max HP
  */
 
-#include "ScriptMgr.h"
-#include "Player.h"
 #include "Creature.h"
-#include "SpellInfo.h"
-#include "DungeonMasterMgr.h"
 #include "DMConfig.h"
+#include "DungeonMasterMgr.h"
+#include "Player.h"
+#include "ScriptMgr.h"
+#include "SpellInfo.h"
 
 using namespace DungeonMaster;
 
@@ -22,9 +22,10 @@ class dm_unit_script : public UnitScript
 public:
     dm_unit_script() : UnitScript("dm_unit_script") {}
 
-    void ModifyPeriodicDamageAurasTick(Unit* target, Unit* attacker, uint32& damage, SpellInfo const* /*spellInfo*/) override
+    void ModifyPeriodicDamageAurasTick(Unit* target, Unit* attacker, uint32& damage, SpellInfo const* spell) override
     {
-        ScaleDamage(target, attacker, damage);
+        if (spell && !spell->IsPositive() && !spell->HasAura(SPELL_AURA_PERIODIC_HEAL))
+            ScaleDamage(target, attacker, damage);
     }
 
     void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* /*spellInfo*/) override
@@ -61,7 +62,7 @@ public:
         if (!player || !sDungeonMasterMgr->GetSessionSnapshotByPlayer(player->GetGUID(), session) || !session.IsActive())
             return;
 
-        if (creature->GetMapId() != session.MapId)
+        if (!session.Matches(creature->GetMapId(), creature->GetInstanceId()))
             return;
 
         sDungeonMasterMgr->HandleCreatureDeath(creature, player->GetGUID());
@@ -82,7 +83,7 @@ private:
 
         ObjectGuid playerGuid = player->GetGUID();
 
-        if (sDungeonMasterMgr->GetSessionIdByPlayer(playerGuid) == 0)
+        if (!sDungeonMasterMgr->IsParticipant(player))
             return;
 
         if (attacker)

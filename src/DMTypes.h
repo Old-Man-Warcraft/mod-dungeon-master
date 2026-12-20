@@ -10,8 +10,8 @@
 #include "ObjectGuid.h"
 #include "Position.h"
 #include <algorithm>
-#include <unordered_map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 class Player;
@@ -110,6 +110,7 @@ struct SpawnedCreature
     bool        IsRare     = false;
     bool        IsDead     = false;
     bool        LootFilled = false;   // true once FillCreatureLoot has run post-death
+    uint64      MissingSince = 0;
     bool        KillCredited = false; // true once kill XP/count has been awarded
 };
 
@@ -166,6 +167,11 @@ struct Session
     bool    PopulationPending = false;
 
     Position EntrancePos;
+
+    bool Matches(uint32 mapId, uint32 instanceId) const
+    {
+        return InstanceId && InstanceId == instanceId && MapId == mapId;
+    }
 
     bool IsSessionCreature(ObjectGuid guid) const
     {
